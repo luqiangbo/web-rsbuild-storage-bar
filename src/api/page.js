@@ -226,6 +226,36 @@ async function executePage(operation, input, expectedOrigin) {
       };
     });
   }
+  async function deleteStores(name, stores) {
+    const db = (await listDatabases()).find((item) => item.name === name);
+    if (!db) throw new Error("数据库已不存在，请刷新");
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open(name, db.version + 1);
+      let blocked = false;
+      let upgraded = false;
+      request.onblocked = () => {
+        blocked = true;
+        reject(new Error("数据库被占用，请关闭其他连接后重试"));
+      };
+      request.onupgradeneeded = (event) => {
+        // A blocked request can resume after the failure has already been reported.
+        if (blocked || event.oldVersion !== db.version ||
+          stores.some((store) => !request.result.objectStoreNames.contains(store))) {
+          request.transaction.abort();
+          return;
+        }
+        for (const store of stores) request.result.deleteObjectStore(store);
+        upgraded = true;
+      };
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        request.result.close();
+        if (upgraded) resolve();
+        else reject(new Error("数据库版本已变化，请刷新"));
+      };
+    });
+  }
+
   async function deleteDatabase(name) {
     const previous = state.deletions.get(name);
     if (previous?.status === "pending") return previous;
@@ -280,21 +310,6 @@ async function executePage(operation, input, expectedOrigin) {
     if (matches.length !== 1 || requestId(matches[0]) !== identity) throw new Error("同一 URL 有无法区分的缓存变体");
     return request;
   }
-  async function clearCache() {
-    const names = await listCacheNames();
-    return Promise.all(names.map(async (name) => {
-      try {
-        return { name, ...(await caches.delete(name) ? result("success") : result("failed", "缓存已变化")) };
-      } catch (error) {
-        return { name, ...result("failed", message(error)) };
-      }
-    }));
-  }
-  async function attempt(work) {
-    try { return { rows: await work() }; }
-    catch (error) { return { rows: [], error: message(error) }; }
-  }
-
   function videoType(type = "", name = "") {
     const mime = type.split(";")[0].trim().toLowerCase();
     if (mime.startsWith("video/")) return type;
@@ -341,36 +356,64 @@ async function executePage(operation, input, expectedOrigin) {
     return type ? { name, path, type, size: file.size, modified: file instanceof File ? file.lastModified : null } : null;
   }
 
-  function recordMedia(value) {
+  function recordMedia(value, removals) {
     const items = [];
     const seen = new Set();
     let visited = 0;
-    const visit = (item, path) => {
+    const visit = (item, path, remove) => {
       if (++visited > 2000 || path.length > 16 || items.length >= 12 ||
         !item || typeof item !== "object" || seen.has(item)) return;
       seen.add(item);
       if (item instanceof Blob) {
         const media = fileMedia(item, path);
-        if (media) items.push(media);
+        if (media) {
+          items.push(media);
+          removals?.set(JSON.stringify(path), { media, remove });
+        }
       } else if (item instanceof Map || item instanceof Set) {
         let index = 0;
         for (const entry of item) {
           if (visited >= 2000 || items.length >= 12) break;
           if (item instanceof Map) {
             visit(entry[0], [...path, ["mapKey", index]]);
-            visit(entry[1], [...path, ["mapValue", index]]);
-          } else visit(entry, [...path, ["set", index]]);
+            visit(entry[1], [...path, ["mapValue", index]], () => item.set(entry[0], null));
+          } else visit(entry, [...path, ["set", index]], () => item.delete(entry));
           index++;
         }
       } else if (Array.isArray(item) || Object.getPrototypeOf(item) === Object.prototype) {
         for (const key of Object.keys(item)) {
           if (visited >= 2000 || items.length >= 12) break;
-          visit(item[key], [...path, ["property", key]]);
+          visit(item[key], [...path, ["property", key]], () => delete item[key]);
         }
       }
     };
     visit(value, []);
     return items;
+  }
+
+  async function deleteRecordMedia(store) {
+    const groups = new Map();
+    for (const entry of input.entries) {
+      const id = JSON.stringify(entry.key);
+      if (!groups.has(id)) groups.set(id, []);
+      groups.get(id).push(entry);
+    }
+    for (const entries of groups.values()) {
+      const cursor = await requestValue(store.openCursor(IDBKeyRange.only(decodeKey(entries[0].key))));
+      if (!cursor) throw new Error("素材记录已不存在，请刷新");
+      // Resolve all paths before mutating collections so Set indices remain stable.
+      const removals = new Map();
+      const value = cursor.value;
+      recordMedia(value, removals);
+      for (const entry of entries) {
+        const match = removals.get(JSON.stringify(entry.path));
+        if (!match || ["name", "size", "type", "modified"].some((key) => match.media[key] !== entry[key]) ||
+          (entry.path.length && !match.remove)) throw new Error("视频素材已变化，请刷新");
+        match.remove?.();
+      }
+      await requestValue(entries[0].path.length ? cursor.update(value) : cursor.delete());
+    }
+    return input.entries.map(({ name }) => ({ name, ...result("success") }));
   }
 
   function entryAt(iterable, index) {
@@ -499,7 +542,7 @@ async function executePage(operation, input, expectedOrigin) {
       const equivalents = await cache.keys(request);
       const identical = equivalents.length === 1 && requestId(equivalents[0]) === requestId(request);
       rows.push({ ...video, id: records[index].id, name: request.url,
-        error: identical ? video.error : "无法区分同 URL 的缓存变体" });
+        ambiguous: !identical, error: identical ? video.error : "无法区分同 URL 的缓存变体" });
     }
     return { rows, next: end < requests.length ? end : null };
   }
@@ -717,6 +760,9 @@ async function executePage(operation, input, expectedOrigin) {
       case "idbClear":
         await withStore("readwrite", (store) => requestValue(store.clear()));
         break;
+      case "idbDeleteStores":
+        await deleteStores(input.dbName, input.stores);
+        break;
       case "idbDeleteDatabase":
         data = await deleteDatabase(input.dbName);
         break;
@@ -746,6 +792,59 @@ async function executePage(operation, input, expectedOrigin) {
       case "cacheMedia":
         data = await cacheMedia();
         break;
+      case "idbDeleteMedia":
+        data = await withStore("readwrite", deleteRecordMedia);
+        break;
+      case "mediaDirectoryPaths": {
+        // Enumerate directory nodes only, including collapsed and paginated branches.
+        const paths = [...input.paths];
+        if (input.kind === "opfs") {
+          const queue = [];
+          for (const path of input.paths) queue.push([path, await opfsDirectory(path)]);
+          while (queue.length) {
+            const [parent, directory] = queue.pop();
+            for await (const entry of directory.values()) {
+              if (entry.kind !== "directory") continue;
+              const child = [...parent, entry.name];
+              paths.push(child);
+              queue.push([child, entry]);
+            }
+          }
+        } else if (input.kind === "idb") {
+          for (const path of input.paths) {
+            if (path.length !== 1) continue;
+            const db = await openDb(path[0]);
+            try {
+              for (const name of db.objectStoreNames) paths.push([...path, name]);
+            } finally {
+              db.close();
+            }
+          }
+        }
+        data = paths;
+        break;
+      }
+      case "opfsDeleteDirectory": {
+        if (!input.path.length) throw new Error("不能删除根目录");
+        const folder = await opfsDirectory(input.path);
+        await folder.remove({ recursive: true });
+        break;
+      }
+      case "opfsDeleteFiles": {
+        const directory = await opfsDirectory(input.path);
+        data = await Promise.all(input.entries.map(async ({ name, size, modified }) => {
+          try {
+            const handle = await directory.getFileHandle(name);
+            const file = await handle.getFile();
+            if (file.size !== size || file.lastModified !== modified) throw new Error("文件已变化，请刷新");
+            await handle.remove();
+            return { name, ...result("success") };
+          } catch (error) {
+            return { name, ...result("failed", message(error)) };
+          }
+        }));
+        break;
+      }
       case "opfsList":
         data = await listOpfs();
         break;
@@ -784,18 +883,6 @@ async function executePage(operation, input, expectedOrigin) {
         if (!await caches.delete(input.cacheName)) throw new Error("缓存已不存在，请刷新");
         state.caches.delete(input.cacheName);
         break;
-      case "pageClear": {
-        const [local, session, cache, idb] = await Promise.all([
-          attempt(() => { localStorage.clear(); return []; }),
-          attempt(() => { sessionStorage.clear(); return []; }),
-          attempt(clearCache),
-          attempt(async () => Promise.all((await listDatabases()).map(async ({ name }) => ({
-            name, ...await deleteDatabase(name),
-          })))),
-        ]);
-        data = { local, session, cache, idb };
-        break;
-      }
       default:
         throw new Error(`未知操作：${operation}`);
     }

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Alert, App, Badge, Button, Checkbox, DatePicker, Input, Select, Space, Switch, Table, Tabs, Tag, Tooltip, Typography } from "antd";
 import dayjs from "dayjs";
 import "dayjs/locale/zh-cn";
-import { cookieSameSite, deleteCookies, getSiteCookies, saveCookie } from "../api/cookies.js";
+import { cookieSameSite, saveCookie } from "../api/cookies.js";
 import { runInPage, verifyTarget } from "../api/page.js";
 import Records, { StateMessage } from "./Records.jsx";
 import { PAGE_SIZE } from "./useRecords.js";
@@ -10,7 +10,7 @@ import { useTarget } from "./useTarget.js";
 import CookieTransfer from "./CookieTransfer.jsx";
 import IconAction from "./IconAction.jsx";
 import {
-  IconAlert, IconDatabase, IconDelete, IconExternal, IconLock, IconMedia, IconRefresh, IconRevert, IconSettings, IconUnlock,
+  IconAlert, IconDatabase, IconExternal, IconLock, IconMedia, IconRefresh, IconRevert, IconSettings, IconUnlock,
 } from "./Icons.jsx";
 import JsonEditor from "./JsonEditor.jsx";
 import { hasRoundedInteger, jsonError } from "./jsonDocument.js";
@@ -27,10 +27,6 @@ const sections = [
   ["cache", "Cache", "Cache"],
 ];
 const isWebStorage = (section) => section === "local" || section === "session";
-const categories = [
-  ["idb", "IndexedDB"], ["cookies", "Cookies"], ["local", "LocalStorage"],
-  ["session", "SessionStorage"], ["cache", "Cache Storage"],
-];
 const errorText = (error) => error?.message || String(error);
 const editorForm = "storagebar-record-editor";
 const sameSiteLabel = { unspecified: "未指定", strict: "Strict", lax: "Lax", no_restriction: "None" };
@@ -282,14 +278,13 @@ export default function StorageBar() {
           ? settled.find(({ name }) => name === row.name) ?? row : row);
         setReport((last) => {
           if (!last || last.target.key !== currentPending.target.key) return last;
-          return last.categories ? {
-            ...last, categories: { ...last.categories, idb: { ...last.categories.idb, rows: merged(last.categories.idb.rows) } },
-          } : last.database ? { ...last, results: merged(last.results) } : last;
+          return last.database || last.mediaDirectories ? { ...last, results: merged(last.results) } : last;
         });
         const failed = settled.filter(({ status }) => status === "failed");
         notify(failed.length ? failed.map(({ name, detail }) => t("{name} 删除失败：{error}", { name, error: t(detail) })).join("; ")
           : t("已完成 {count} 个 IndexedDB 数据库的删除", { count: settled.length }), failed.length ? "error" : "success");
         const remaining = records.filter(({ status }) => status === "pending").map(({ name }) => name);
+        if (failed.length) setMediaRevision((value) => value + 1);
         setPending(remaining.length ? { ...currentPending, names: remaining } : null);
         bump();
       } catch (error) {
@@ -416,39 +411,16 @@ export default function StorageBar() {
       notify(message);
     });
   }
-  function clearSite() {
-    openConfirm({
-      target, title: t("清理当前站点的存储？"), label: t("清理站点"), focus: settingsButton,
-      scope: "IndexedDB、LocalStorage、SessionStorage、Cookies 和 Cache Storage",
-      details: t("SessionStorage 仅清理此标签页。Cookies 覆盖此标签页存储区中已授权的相关未分区 Cookie，可能包含共享的父域 Cookie。"),
-      run: async (verify) => {
-        const [page, cookies] = await Promise.allSettled([
-          runInPage(target, "pageClear"),
-          (async () => {
-            const list = await getSiteCookies(target);
-            return { rows: await deleteCookies(target, list, verify) };
-          })(),
-        ]);
-        const outcomes = {};
-        for (const [key] of categories) {
-          outcomes[key] = key === "cookies"
-            ? cookies.status === "fulfilled" ? cookies.value : { error: errorText(cookies.reason) }
-            : page.status === "fulfilled" ? page.value[key] : { error: errorText(page.reason) };
-        }
-        return { categories: outcomes };
-      },
-    });
-  }
   async function runConfirmed() {
     const action = confirm;
     await mutate(action.target, action.run, (output) => {
       setConfirm(null);
-      action.after?.();
-      const records = output.categories?.idb.rows ?? (output.database ? output.results : []);
+      action.after?.(output);
+      const records = output.database || output.mediaDirectories ? output.results : [];
       const names = records.filter(({ status }) => status === "pending").map(({ name }) => name);
       trackPending(action.target, names);
       const incomplete = output.results?.some(({ status }) => status !== "success");
-      if (output.categories || incomplete) setReport({ ...output, title: output.categories ? t("站点清理结果") : action.title.replace(/[？?]$/, ""), target: action.target });
+      if (incomplete) setReport({ ...output, title: action.title.replace(/[？?]$/, ""), target: action.target });
       else notify(output.message || t("已完成"));
     });
   }
@@ -570,15 +542,11 @@ export default function StorageBar() {
           <IconAction icon={<IconSettings />} label={t("设置")} aria-haspopup="dialog" ref={settingsButton}
             onClick={() => { rememberFocus(settingsButton); setSettingsError(""); setSettings({ ...prefs }); }} />
         </div>
-        <div className="action-group">
-          <IconAction danger icon={<IconDelete />} label={t("清理当前站点")} aria-haspopup="dialog"
-            disabled={!isReady || working} onClick={clearSite} />
-        </div>
       </div>
     </header>
     <div className="workspace-surface" id="storagebar-workspace">
       {showMedia ? <section className="workspace workspace-media-content" aria-label={t("本地媒体")}>
-        {isReady ? <MediaBrowser key={target.key} target={target} refreshVersion={mediaRevision}
+        {isReady ? <MediaBrowser key={target.key} target={target} refreshVersion={mediaRevision} showConfirm={openConfirm} working={working}
           initialLocation={mediaLocation.current?.targetKey === target.key ? mediaLocation.current : null}
           onLocationChange={(location) => { mediaLocation.current = { targetKey: target.key, ...location }; }} /> : targetStatus}
       </section> : <Tabs className="storage-tabs" size="small" tabBarGutter={10} activeKey={section} onChange={setSection}
@@ -623,8 +591,7 @@ export default function StorageBar() {
       footer={<Button type="primary" onClick={() => setReport(null)}>{t("关闭")}</Button>}>
       <div className="metadata-card">
         <Table className="compact-table" size="small" tableLayout="fixed" pagination={false} columns={outcomeColumns(t)}
-          rowKey="label" dataSource={report.categories ? categories.map(([key, label]) => ({ label, value: report.categories[key] }))
-            : [{ label: report.database ? "IndexedDB" : report.message, value: { rows: report.results } }]} />
+          rowKey="label" dataSource={[{ label: report.database ? "IndexedDB" : report.message, value: { rows: report.results } }]} />
       </div>
     </WideModal>}
     {settings && <WideModal size="sm" className="settings-modal" title={t("设置")} maskClosable

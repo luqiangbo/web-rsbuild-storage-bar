@@ -1,9 +1,9 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Alert, Breadcrumb, Button, Input, Progress, Segmented, Spin, Table, Tag, Tooltip, Typography } from "antd";
+import { Alert, Breadcrumb, Button, Checkbox, Input, Progress, Segmented, Spin, Splitter, Table, Tag, Tooltip, Typography } from "antd";
 import { runInPage } from "../api/page.js";
 import IconAction from "./IconAction.jsx";
 import {
-  IconArrowLeft, IconAudio, IconClose, IconCopy, IconDownload, IconFile, IconFileText, IconFolder,
+  IconArrowLeft, IconAudio, IconClose, IconCopy, IconDelete, IconDownload, IconFile, IconFileText, IconFolder,
   IconGrid, IconImage, IconList, IconNext, IconPlay, IconPrev, IconSearch, IconVideo, IconZoomIn, IconZoomOut,
 } from "./Icons.jsx";
 import JsonViewer from "./JsonViewer.jsx";
@@ -12,7 +12,7 @@ import { usePreferences } from "./preferences.js";
 import { useRead } from "./useRecords.js";
 import useFeedback from "./useFeedback.jsx";
 import WideModal from "./WideModal.jsx";
-import MediaDirectory, { isMediaContainer, mediaPathKey, mediaRoots, readMediaFolders } from "./MediaDirectory.jsx";
+import MediaDirectory, { directoryKey, isMediaContainer, mediaPathKey, mediaRoots, readMediaFolders } from "./MediaDirectory.jsx";
 import MediaThumbnail, { createThumbnailQueue } from "./MediaThumbnail.jsx";
 import { autoPreviewLimit, mediaLimit, readMediaBlob } from "./mediaTransfer.js";
 
@@ -50,6 +50,36 @@ function fileSource(row, { kind, path }) {
   if (kind === "opfs") return { ...row, kind, path };
   if (kind === "idb") return { ...row, kind, dbName: path[0], storeName: path[1] };
   return { ...row, kind, cacheName: path[0] };
+}
+
+const containsFolder = (parent, item) => parent.source === item.source &&
+  parent.folder.every((name, index) => name === item.folder[index]);
+
+async function deleteDirectories(target, selection) {
+  const groups = new Map();
+  for (const item of selection) {
+    const key = item.source === "idb" ? JSON.stringify(["idb", item.folder[0]]) : item.key;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(item);
+  }
+  const results = [];
+  for (const group of groups.values()) {
+    const [{ source, folder }] = group;
+    let outcome = { status: "success" };
+    try {
+      if (source === "opfs") await runInPage(target, "opfsDeleteDirectory", { path: folder });
+      else if (source === "cache") await runInPage(target, "cacheDelete", { cacheName: folder[0] });
+      else if (folder.length === 1) outcome = await runInPage(target, "idbDeleteDatabase", { dbName: folder[0] });
+      else await runInPage(target, "idbDeleteStores", { dbName: folder[0], stores: group.map((item) => item.folder[1]) });
+    } catch (error) {
+      outcome = { status: "failed", detail: errorText(error) };
+    }
+    for (const item of group) {
+      const name = source === "idb" && folder.length === 1 ? folder[0] : item.label;
+      results.push({ ...outcome, name, item });
+    }
+  }
+  return results;
 }
 
 function safeFileName(name, mime) {
@@ -377,7 +407,7 @@ export function MediaPreview({ target, source, autoRead = false, onClose, onPrev
   </div>;
 }
 
-const sources = Object.entries(mediaRoots).map(([value, label]) => ({ value, label }));
+
 
 function createPreviewCache(limit = 12) {
   const map = new Map();
@@ -411,7 +441,7 @@ function createPreviewCache(limit = 12) {
   };
 }
 
-export default function MediaBrowser({ target, refreshVersion, initialLocation, onLocationChange }) {
+export default function MediaBrowser({ target, refreshVersion, initialLocation, onLocationChange, showConfirm, working }) {
   const { t, language } = usePreferences();
   const notify = useFeedback();
   const [kind, setKind] = useState(initialLocation?.kind ?? "opfs");
@@ -423,6 +453,7 @@ export default function MediaBrowser({ target, refreshVersion, initialLocation, 
   const [typeFilter, setTypeFilter] = useState("all");
   const [revision, setRevision] = useState(0);
   const [width, setWidth] = useState(null);
+  const [directoryWidth, setDirectoryWidth] = useState(null);
   const [layout, setLayout] = useState(null);
   const scrollRef = useRef(null);
   const previewCache = useMemo(() => createPreviewCache(12), [target.key]);
@@ -488,6 +519,170 @@ export default function MediaBrowser({ target, refreshVersion, initialLocation, 
   const files = useMemo(() => filteredRows.filter((row) => !row.directory), [filteredRows]);
   const openableFiles = useMemo(() => files.filter((row) => canOpen(row, kind)), [files, kind]);
 
+  const [fileSelections, setFileSelections] = useState({});
+  const fileScope = JSON.stringify([pageScope, cursor, search, typeFilter]);
+  const checked = fileSelections[kind]?.scope === fileScope ? fileSelections[kind].keys : new Set();
+  function setChecked(keys, source = kind) {
+    setFileSelections((current) => ({ ...current, [source]: keys.size ? { scope: fileScope, keys } : null }));
+  }
+  const deleteButton = useRef(null);
+  const [treeSelection, setTreeSelection] = useState([]);
+  const [selecting, setSelecting] = useState(false);
+  const selectionJob = useRef(null);
+  const directories = treeSelection.filter((item) => item.source === kind);
+  const directoryKeys = new Set(directories.map(({ key }) => key));
+  useLayoutEffect(() => {
+    setTreeSelection([]);
+    setFileSelections({});
+    setSelecting(false);
+    return () => { selectionJob.current = null; };
+  }, [showTree, refreshVersion]);
+
+  function clearDirectories(source) {
+    selectionJob.current = null;
+    setSelecting(false);
+    setTreeSelection((current) => current.filter((item) => item.source !== source));
+  }
+
+  async function selectDirectories(source, items, replace, keepFiles = false) {
+    if (working || selectionJob.current) return;
+    if (!replace && source !== kind) navigate(source, []);
+    const [item] = items;
+    if (!replace && treeSelection.some(({ key }) => key === item.key)) {
+      // Never recursively delete an ancestor of an unchecked node.
+      setTreeSelection((current) => current.filter((entry) =>
+        !containsFolder(entry, item) && !containsFolder(item, entry)));
+      return;
+    }
+    const job = {};
+    selectionJob.current = job;
+    try {
+      let paths = items.map(({ folder }) => folder);
+      if (paths.some((folder) => isMediaContainer(source, folder))) {
+        setSelecting(true);
+        paths = await runInPage(target, "mediaDirectoryPaths", { kind: source, paths });
+      }
+      if (selectionJob.current !== job) return;
+      if (!keepFiles) setChecked(new Set(), source);
+      const entries = paths.map((folder) => ({
+        key: directoryKey(source, folder), source, folder,
+        label: [mediaRoots[source], ...folder.map((name) => name || t("（空名称）"))].join(" / "),
+      }));
+      setTreeSelection((current) => [
+        ...current.filter((entry) => replace ? entry.source !== source : !containsFolder(item, entry)),
+        ...entries,
+      ]);
+    } catch (error) {
+      if (selectionJob.current === job) notify(t(errorText(error)), "error");
+    } finally {
+      if (selectionJob.current === job) {
+        selectionJob.current = null;
+        setSelecting(false);
+      }
+    }
+  }
+
+  function confirmDirectories() {
+    if (!directories.length || working || (chosen.length && (kind !== "opfs" || locked))) return;
+    const count = directories.length + chosen.length;
+    // Count every selected node, but delete each selected subtree just once.
+    const roots = directories.filter(({ folder }) => !directoryKeys.has(directoryKey(kind, folder.slice(0, -1))));
+    const sizes = new Map();
+    for (const { folder } of directories) {
+      let depth = folder.length;
+      while (depth > 1 && directoryKeys.has(directoryKey(kind, folder.slice(0, depth - 1)))) depth--;
+      const key = directoryKey(kind, folder.slice(0, depth));
+      sizes.set(key, (sizes.get(key) ?? 0) + 1);
+    }
+    const hasStores = roots.some(({ source, folder }) => source === "idb" && folder.length === 2);
+    showConfirm({
+      target, focus: deleteButton, scope: mediaRoots[kind],
+      title: t("删除选中的 {count} 项？", { count }), label: t("删除"),
+      details: <>
+        {t("所选目录及其全部内容（包括非媒体数据）将被永久删除。")}
+        {hasStores && <strong> {t("删除对象仓库会升级数据库版本，可能影响网站使用。")}</strong>}
+        <ul>
+          {roots.map(({ key, label }) => <li key={key}>{label} · {t("共 {count} 项", { count: sizes.get(key) })}</li>)}
+          {chosen.map((row) => <li key={rowKey(row)}>{[...labels, row.name].join(" / ")}</li>)}
+        </ul>
+      </>,
+      run: async () => {
+        const results = await deleteDirectories(target, roots);
+        // Only OPFS lists files and directories together.
+        if (chosen.length) {
+          try {
+            results.push(...await runInPage(target, "opfsDeleteFiles", { path, entries: chosen }));
+          } catch (error) {
+            for (const { name } of chosen) results.push({ name, status: "failed", detail: errorText(error) });
+          }
+        }
+        const done = results.reduce((sum, { status, item }) =>
+          status === "success" ? sum + (sizes.get(item?.key) ?? 1) : sum, 0);
+        return { results, mediaDirectories: true, message: t("已删除 {done}/{count} 项", { done, count }) };
+      },
+      after: ({ results }) => {
+        clearDirectories(kind);
+        const removed = results.find(({ status, item }) =>
+          item && status !== "failed" && containsFolder(item, { source: kind, folder: path }));
+        if (removed) navigate(kind, removed.item.folder.slice(0, -1));
+        refresh();
+      },
+    });
+  }
+  useLayoutEffect(() => {
+    if (fileSelections[kind] && fileSelections[kind].scope !== fileScope) setChecked(new Set());
+  }, [fileScope]);
+  function deletionError(row) {
+    if (kind === "cache") return row.ambiguous ? row.error : "";
+    if (kind === "idb" && row.path?.at(-1)?.[0] === "mapKey") return "无法单独删除 Map 键";
+    return row.error;
+  }
+  const selectable = files.filter((row) => !deletionError(row));
+  const chosen = selectable.filter((row) => checked.has(rowKey(row)));
+  const locked = loading || selecting || working || listing.status !== "ready";
+
+  function checkbox(row) {
+    if (row.directory) {
+      const item = folderItem(row);
+      const selected = directoryKeys.has(item.key);
+      return <Checkbox aria-label={t("选择 {name}", { name: row.name })} disabled={locked}
+        checked={selected} indeterminate={!selected && directories.some((entry) => containsFolder(item, entry))}
+        onChange={() => selectDirectories(kind, [item], false, true)} />;
+    }
+    const key = rowKey(row);
+    const reason = deletionError(row);
+    return <Checkbox aria-label={t("选择 {name}", { name: row.name })} title={reason ? t(reason) : undefined}
+      checked={checked.has(key)} disabled={locked || !!reason}
+      onChange={(event) => {
+        if (showTree || kind !== "opfs" || directories.some((entry) => containsFolder(entry, { source: kind, folder: path }))) clearDirectories(kind);
+        const next = new Set(checked);
+        if (event.target.checked) next.add(key);
+        else next.delete(key);
+        setChecked(next);
+      }} />;
+  }
+
+  function deleteSelected() {
+    const count = chosen.length;
+    if (locked || !count) return;
+    showConfirm({
+      target, focus: deleteButton, scope: labels.join(" / "),
+      title: t("删除选中的 {count} 项？", { count }), label: t("删除"),
+      details: kind === "idb" ? t("删除选中的媒体字段。若媒体本身就是整条记录，将删除该记录。")
+        : count === 1 ? chosen[0].name : t("共 {count} 项", { count }),
+      run: async () => {
+        const results = kind === "opfs"
+          ? await runInPage(target, "opfsDeleteFiles", { path, entries: chosen })
+          : kind === "idb"
+            ? await runInPage(target, "idbDeleteMedia", { dbName: path[0], storeName: path[1], entries: chosen })
+            : await runInPage(target, "cacheDeleteEntries", { cacheName: path[0], entries: chosen });
+        const done = results.filter(({ status }) => status === "success").length;
+        return { results, message: t("已删除 {done}/{count} 项", { done, count }) };
+      },
+      after: refresh,
+    });
+  }
+
   const selected = loading ? null : openableFiles.find((row) => rowKey(row) === selectedId) ?? null;
   const selectedIndex = selected ? openableFiles.findIndex((row) => rowKey(row) === rowKey(selected)) : -1;
   const sourcesByRow = useMemo(() => new Map(listing.value?.rows
@@ -520,8 +715,11 @@ export default function MediaBrowser({ target, refreshVersion, initialLocation, 
     setTypeFilter("all");
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }
-  function navigate(nextKind, nextPath) {
-    if (kind === nextKind && mediaPathKey(path) === mediaPathKey(nextPath)) return;
+  const lastPaths = useRef({});
+  function navigate(nextKind, nextPath = lastPaths.current[nextKind] ?? []) {
+    if (working || (kind === nextKind && mediaPathKey(path) === mediaPathKey(nextPath))) return;
+    lastPaths.current[kind] = path;
+
     setKind(nextKind);
     setPath(nextPath);
     onLocationChange({ kind: nextKind, path: nextPath });
@@ -530,11 +728,13 @@ export default function MediaBrowser({ target, refreshVersion, initialLocation, 
   function move(index) {
     const cursors = [...activePage.cursors];
     if (index > activePage.index) cursors[index] = listing.value.next;
+    if (!showTree) clearDirectories(kind);
     setPage({ scope: pageScope, index, cursors });
     setSelectedId(null);
     if (scrollRef.current) scrollRef.current.scrollTop = 0;
   }
   function refresh() {
+    setChecked(new Set());
     previewCache.clear();
     reset();
     setRevision((value) => value + 1);
@@ -590,6 +790,11 @@ export default function MediaBrowser({ target, refreshVersion, initialLocation, 
           : kind === "opfs" ? t("可下载") : t("此格式暂无预览");
 
   const listColumns = [
+    {
+      key: "select", width: 34, align: "center", className: "select-column",
+      onCell: () => ({ onClick: (event) => event.stopPropagation() }),
+      render: (_, row) => checkbox(row),
+    },
     {
       title: t("名称"), key: "file",
       render: (_, row) => {
@@ -651,69 +856,98 @@ export default function MediaBrowser({ target, refreshVersion, initialLocation, 
     })),
   ];
 
-  const showFilterBar = allRows.length > 0 || isFiltered;
+  function folderItem(row) {
+    const folder = [...path, row.name];
+    return { source: kind, folder, key: JSON.stringify([kind, ...folder]) };
+  }
+  const selectionCount = directories.length + chosen.length;
+  const pageCount = selectable.length + folders.length;
+  const pageChecked = chosen.length + folders.filter((row) =>
+    directoryKeys.has(folderItem(row).key)).length;
+  const directoryControl = width !== null && <MediaDirectory key={refreshVersion} revision={revision} target={target}
+    kind={kind} path={path} onNavigate={navigate} compact={!showTree}
+    selection={treeSelection} onSelectDirectories={selectDirectories} working={working || selecting} />;
 
-  return <div className="media-workspace" ref={setLayout}>
-    <div className="media-shell" data-tree={showTree || undefined} data-split={splitPreview && !!selectedSource || undefined}>
-      {showTree && <nav className="media-directory" aria-label={t("目录")}>
-        <MediaDirectory key={JSON.stringify([revision, refreshVersion])} target={target} kind={kind} path={path} onNavigate={navigate} />
-      </nav>}
-      <div className="media-main">
-        <div className="media-header">
-          {!showTree && <Segmented className="media-source-switch" block size="small" options={sources}
-            aria-label={t("媒体来源")} value={kind} onChange={(value) => navigate(value, [])} />}
-          <div className="media-browser-path">
-            {path.length > 0 && <IconAction icon={<IconArrowLeft />} label={t("上一级")}
-              disabled={loading} onClick={() => navigate(kind, path.slice(0, -1))} />}
-            <Breadcrumb aria-label={t("路径")} items={crumbs} />
-            <span className="media-browser-progress" role={loading ? "status" : undefined}
-              aria-label={loading ? t("正在读取…") : undefined}>{loading && <Spin size="small" />}</span>
-          </div>
-          {showFilterBar && <div className="media-toolbar">
-            <Input size="small" className="search" prefix={<IconSearch />} allowClear
-              aria-label={t("筛选文件名")} placeholder={t("筛选文件名")}
-              value={search} onChange={(event) => setSearch(event.target.value)} />
-            {typeOptions.length > 2 && <Segmented size="small" className="media-type-filter"
-              aria-label={t("媒体类型")} value={activeTypeFilter} options={typeOptions} onChange={setTypeFilter} />}
-            <div className="workspace-switch media-view-switch" role="group" aria-label={t("视图模式")}>
-              <IconAction icon={<IconGrid />} label={t("卡片视图")} aria-pressed={viewMode === "grid"}
-                onClick={() => setViewMode("grid")} />
-              <IconAction icon={<IconList />} label={t("列表视图")} aria-pressed={viewMode === "list"}
-                onClick={() => setViewMode("list")} />
-            </div>
-          </div>}
+  const hasInspector = splitPreview && !!selectedSource;
+  const availableWidth = hasInspector ? width * 0.62 : width;
+  const maxDirectoryWidth = Math.max(184, Math.floor(availableWidth - 320));
+  const defaultDirectoryWidth = Math.min(260, Math.max(192, Math.round(width * 0.23)));
+  const panelWidth = Math.min(directoryWidth ?? defaultDirectoryWidth, maxDirectoryWidth);
+  const main = (
+    <div className="media-main">
+      <div className="media-header">
+        {!showTree && directoryControl}
+        <div className="media-browser-path">
+          {path.length > 0 && <IconAction icon={<IconArrowLeft />} label={t("上一级")}
+            disabled={loading} onClick={() => navigate(kind, path.slice(0, -1))} />}
+          <Breadcrumb aria-label={t("路径")} items={crumbs} />
+          <span className="media-browser-progress" role={loading ? "status" : undefined}
+            aria-label={loading ? t("正在读取…") : undefined}>{loading && <Spin size="small" />}</span>
+          <Typography.Text type="secondary" className="media-selection-count" role="status">
+            {selecting ? t("正在读取…") : t("已选 {count} 项", { count: selectionCount })}
+          </Typography.Text>
+          <IconAction danger ref={deleteButton} icon={<IconDelete />} aria-haspopup="dialog"
+            label={selectionCount ? `${t("删除所选")} · ${mediaRoots[kind]} (${selectionCount})` : t("删除所选")}
+            disabled={working || selecting || !selectionCount || (!!chosen.length && locked)}
+            onClick={directories.length ? confirmDirectories : deleteSelected} />
         </div>
-        <div className="media-content-scroll" ref={scrollRef} aria-label={t("文件 / 来源")} aria-busy={loading}>
-          {listing.status === "error" ? <div className="media-state-wrap">
-            <Alert type="error" showIcon title={t(listing.error)} action={<Button size="small" onClick={refresh}>{t("重试")}</Button>} />
-          </div> : loading && !allRows.length ? <div className="state-message" role="status" aria-busy="true">
-            <Spin size="small" />
-            <Typography.Text type="secondary">{t("正在读取…")}</Typography.Text>
-          </div> : !filteredRows.length ? <div className="state-message">
-            <Typography.Title level={5} className="state-title">{t(emptyText)}</Typography.Title>
-            {isFiltered && <Button size="small" onClick={() => { setSearch(""); setTypeFilter("all"); }}>{t("清除筛选")}</Button>}
-          </div> : viewMode === "grid" ? <div className="media-grid-stack">
-            {folders.length > 0 && <div className="media-folder-grid">
-              {folders.map((row) => {
-                const name = row.name || t("（空名称）");
-                return <button key={rowKey(row)} type="button" className="media-folder-card" disabled={loading}
+        <div className="media-toolbar">
+          {!!filteredRows.length && <Checkbox aria-label={t("全选当前页")} title={t("全选当前页")}
+            disabled={locked || !pageCount} checked={!!pageChecked && pageChecked === pageCount}
+            indeterminate={!!pageChecked && pageChecked < pageCount}
+            onChange={(event) => {
+              selectDirectories(kind, event.target.checked ? folders.map(folderItem) : [], true, true);
+              setChecked(new Set(event.target.checked ? selectable.map(rowKey) : []));
+            }} />}
+          <Input size="small" className="search" prefix={<IconSearch />} allowClear
+            aria-label={t("筛选文件名")} placeholder={t("筛选文件名")}
+            value={search} onChange={(event) => { if (!showTree) clearDirectories(kind); setSearch(event.target.value); }} />
+          {typeOptions.length > 2 && <Segmented size="small" className="media-type-filter"
+            aria-label={t("媒体类型")} value={activeTypeFilter} options={typeOptions} onChange={(value) => { if (!showTree) clearDirectories(kind); setTypeFilter(value); }} />}
+          <div className="workspace-switch media-view-switch" role="group" aria-label={t("视图模式")}>
+            <IconAction icon={<IconGrid />} label={t("卡片视图")} aria-pressed={viewMode === "grid"}
+              onClick={() => setViewMode("grid")} />
+            <IconAction icon={<IconList />} label={t("列表视图")} aria-pressed={viewMode === "list"}
+              onClick={() => setViewMode("list")} />
+          </div>
+        </div>
+      </div>
+      <div className="media-content-scroll" ref={scrollRef} aria-label={t("文件 / 来源")} aria-busy={loading}>
+        {listing.status === "error" ? <div className="media-state-wrap">
+          <Alert type="error" showIcon title={t(listing.error)} action={<Button size="small" onClick={refresh}>{t("重试")}</Button>} />
+        </div> : loading && !allRows.length ? <div className="state-message" role="status" aria-busy="true">
+          <Spin size="small" />
+          <Typography.Text type="secondary">{t("正在读取…")}</Typography.Text>
+        </div> : !filteredRows.length ? <div className="state-message">
+          <Typography.Title level={5} className="state-title">{t(emptyText)}</Typography.Title>
+          {isFiltered && <Button size="small" onClick={() => { setSearch(""); setTypeFilter("all"); }}>{t("清除筛选")}</Button>}
+        </div> : viewMode === "grid" ? <div className="media-grid-stack">
+          {folders.length > 0 && <div className="media-folder-grid">
+            {folders.map((row) => {
+              const name = row.name || t("（空名称）");
+              return <div key={rowKey(row)} className="media-folder-card">
+                {checkbox(row)}
+                <button type="button" disabled={loading || working}
                   aria-label={t("打开文件夹 {name}", { name })} onClick={() => selectRow(row)}>
                   <IconFolder className="media-folder-glyph" aria-hidden="true" />
                   <span className="cell-text data-input" title={name}>{name}</span>
                   <IconNext size={12} className="media-folder-arrow" aria-hidden="true" />
-                </button>;
-              })}
-            </div>}
-            {files.length > 0 && <div className="media-card-grid">
-              {files.map((row) => {
-                const category = mediaType(row.type);
-                const Icon = mediaIcons[category] ?? IconFile;
-                const name = row.name || t("（空名称）");
-                const openable = canOpen(row, kind);
-                const previewable = canPreview(row);
-                const active = selected === row;
-                const thumbVisible = showThumb(row, category);
-                return <button key={rowKey(row)} type="button" className="media-card"
+                </button>
+              </div>;
+            })}
+          </div>}
+          {files.length > 0 && <div className="media-card-grid">
+            {files.map((row) => {
+              const category = mediaType(row.type);
+              const Icon = mediaIcons[category] ?? IconFile;
+              const name = row.name || t("（空名称）");
+              const openable = canOpen(row, kind);
+              const previewable = canPreview(row);
+              const active = selected === row;
+              const thumbVisible = showThumb(row, category);
+              return <div key={rowKey(row)} className="media-card-wrap">
+                <div className="media-card-check">{checkbox(row)}</div>
+                <button type="button" className="media-card"
                   data-active={active || undefined} data-disabled={!openable || undefined}
                   disabled={loading || !openable} aria-pressed={active}
                   aria-label={t("查看 {name}", { name })} onClick={() => selectRow(row)}>
@@ -732,32 +966,45 @@ export default function MediaBrowser({ target, refreshVersion, initialLocation, 
                       {!previewable && <span className="cell-text media-card-hint" title={fileHint(row, category)}>{fileHint(row, category)}</span>}
                     </span>
                   </div>
-                </button>;
-              })}
-            </div>}
-          </div> : <Table className="compact-table media-file-table" size="small" tableLayout="fixed" pagination={false}
-            columns={listColumns} dataSource={filteredRows} rowKey={rowKey}
-            onRow={(row) => ({
-              onClick: () => selectRow(row),
-              "data-active": selected === row || undefined,
-              "data-clickable": row.directory || canOpen(row, kind) || undefined,
-            })} />}
-        </div>
-        <footer className="workspace-footer media-footer">
-          <Typography.Text role="status" type="secondary" className="workspace-count">
-            {loading ? t("正在读取…")
-              : isFiltered ? t("筛选出 {shown}/{total} 项", { shown: filteredRows.length, total: allRows.length })
-                : t("共 {count} 项", { count: allRows.length })}
-          </Typography.Text>
-          {(activePage.index > 0 || listing.value?.next != null) && <div className="page-controls">
-            <IconAction icon={<IconPrev />} label={t("上一页")} disabled={loading || activePage.index === 0}
-              onClick={() => move(activePage.index - 1)} />
-            <IconAction icon={<IconNext />} label={t("下一页")} disabled={loading || listing.value?.next == null}
-              onClick={() => move(activePage.index + 1)} />
+                </button>
+              </div>;
+            })}
           </div>}
-        </footer>
+        </div> : <Table className="compact-table media-file-table" size="small" tableLayout="fixed" pagination={false}
+          columns={listColumns} dataSource={filteredRows} rowKey={rowKey}
+          onRow={(row) => ({
+            onClick: () => selectRow(row),
+            "data-active": selected === row || undefined,
+            "data-clickable": row.directory || canOpen(row, kind) || undefined,
+          })} />}
       </div>
-      {splitPreview && selectedSource && <aside className="record-inspector media-inspector" aria-label={t("预览媒体")}>
+      <footer className="workspace-footer media-footer" data-selecting={!!selectionCount || undefined}>
+        <Typography.Text role="status" type="secondary" className="workspace-count">
+          {loading ? t("正在读取…")
+            : isFiltered ? t("筛选出 {shown}/{total} 项", { shown: filteredRows.length, total: allRows.length })
+              : t("共 {count} 项", { count: allRows.length })}
+        </Typography.Text>
+        {(activePage.index > 0 || listing.value?.next != null) && <div className="page-controls">
+          <IconAction icon={<IconPrev />} label={t("上一页")} disabled={loading || activePage.index === 0}
+            onClick={() => move(activePage.index - 1)} />
+          <IconAction icon={<IconNext />} label={t("下一页")} disabled={loading || listing.value?.next == null}
+            onClick={() => move(activePage.index + 1)} />
+        </div>}
+      </footer>
+    </div>
+  );
+
+  return <div className="media-workspace" ref={setLayout}>
+    <div className="media-shell" data-split={hasInspector || undefined}>
+      {showTree ? <Splitter orientation="horizontal" className="media-splitter"
+        onResize={([size]) => setDirectoryWidth(size)}
+        onDraggerDoubleClick={() => setDirectoryWidth(null)}>
+        <Splitter.Panel size={panelWidth} min={184} max={maxDirectoryWidth}>
+          <nav className="media-directory" aria-label={t("目录")}>{directoryControl}</nav>
+        </Splitter.Panel>
+        <Splitter.Panel min={320}>{main}</Splitter.Panel>
+      </Splitter> : main}
+      {hasInspector && <aside className="record-inspector media-inspector" aria-label={t("预览媒体")}>
         <header className="inspector-header">
           <div className="inspector-heading">{previewTitle}</div>
           <IconAction icon={<IconClose />} label={t("关闭预览")} onClick={() => setSelectedId(null)} />
